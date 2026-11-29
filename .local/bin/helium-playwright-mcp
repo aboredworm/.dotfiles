@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+profile="${HELIUM_PROFILE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/net.imput.helium}"
+port_file="$profile/DevToolsActivePort"
+
+if [[ ! -r "$port_file" ]]; then
+  printf '%s\n' \
+    "Helium remote debugging is not enabled or its endpoint is unavailable." \
+    "Open helium://inspect/#remote-debugging in Helium and enable remote debugging." >&2
+  exit 2
+fi
+
+port="$(sed -n '1p' "$port_file")"
+path="$(sed -n '2p' "$port_file")"
+
+if [[ ! "$port" =~ ^[0-9]+$ || ! "$path" =~ ^/devtools/browser/ ]]; then
+  printf '%s\n' "Invalid Helium DevToolsActivePort file: $port_file" >&2
+  exit 2
+fi
+
+export PLAYWRIGHT_MCP_CDP_ENDPOINT="ws://127.0.0.1:${port}${path}"
+export PLAYWRIGHT_MCP_CAPS="${PLAYWRIGHT_MCP_CAPS:-vision}"
+
+exec "$HOME/.local/share/helium-playwright/node_modules/.bin/playwright-mcp" "$@"
