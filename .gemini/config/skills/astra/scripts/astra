@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""Multi-thread (up to 3 concurrent) orchestrator CLI for Neon (agy) -> Astra (pi/codex)."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+
+_EXPLICIT_HOME = os.environ.get("ASTRA_HOME")
+if _EXPLICIT_HOME:
+    ASTRA_STATE_DIR = Path(_EXPLICIT_HOME)
+    WORKTREES_DIR = ASTRA_STATE_DIR / "worktrees"
+else:
+    _xdg_state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
+    ASTRA_STATE_DIR = Path(os.environ.get("ASTRA_STATE_DIR", str(_xdg_state / "astra")))
+    WORKTREES_DIR = Path(os.environ.get("ASTRA_WORKTREES_DIR", "/tmp/astra/worktrees"))
+
+LEGACY_ACTIVE_FILE = ASTRA_STATE_DIR / "active.json"
+ACTIVE_DIR = ASTRA_STATE_DIR / "active"
+META_LOCK_FILE = ASTRA_STATE_DIR / "meta.lock"
+THREADS_DIR = ASTRA_STATE_DIR / "threads"
+HISTORY_FILE = ASTRA_STATE_DIR / "history.jsonl"
+SYSTEM_PROMPT_FILE = Path(__file__).resolve().parent.parent / "references" / "system_prompt.md"
+
+MAX_CONCURRENT = max(1, int(os.environ.get("ASTRA_MAX_CONCURRENT", "3")))
+DEFAULT_BACKEND = os.environ.get("ASTRA_BACKEND", "pi")
+DEFAULT_PI_MODEL = os.environ.get("ASTRA_PI_MODEL", "openai-codex/gpt-6.2-astra")
+DEFAULT_CODEX_MODEL = os.environ.get("ASTRA_CODEX_MODEL", "gpt-6.2-astra")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", text.strip().lower()).strip("-._")
+    return slug[:32] or "task"
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+    return True
+
+
+def ensure_dirs() -> None:
+    ASTRA_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
+    WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+    THREADS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_context_file(repo_root: Path, explicit: str | None) -> str | None:
+    if not explicit or explicit == "none":
+        return None
+    candidate = Path(explicit)
+    if not candidate.is_absolute():
+        candidate = (repo_root / candidate).resolve()
+    else:
+        candidate = candidate.resolve()
+    if not candidate.is_file():
+        die(f"context file not found: {explicit}")
+    try:
+        return str(candidate.relative_to(repo_root))
+    except ValueError:
+        return str(candidate)
+
+
+def append_history(entry: dict) -> None:
+    ensure_dirs()
+    with HISTORY_FILE.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+@contextmanager
+def meta_lock():
+    ensure_dirs()
+    fh = META_LOCK_FILE.open("w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
+def acquire_thread_lock(thread_id: str):
+    thread_dir = THREADS_DIR / thread_id
+    thread_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = thread_dir / "run.lock"
+    fh = lock_path.open("w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        die(f"astra thread {thread_id} is currently busy; run `astra status` to inspect it")
+    return fh
+
+
+def active_file_for(thread_id: str) -> Path:
+    return ACTIVE_DIR / f"{thread_id}.json"
+
+
+def _recover_if_stale(data: dict) -> dict:
+    if data.get("status") == "running" and not is_pid_alive(data.get("pid")):
+        data["status"] = "idle"
+        data["pid"] = None
+        data["stale_recovered_at"] = now_iso()
+        write_active(data)
+    return data
+
+
+def _migrate_legacy_active() -> None:
+    if not LEGACY_ACTIVE_FILE.is_file():
+        return
+    try:
+        data = json.loads(LEGACY_ACTIVE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    tid = data.get("id")
+    if tid:
+        write_active(data)
+    LEGACY_ACTIVE_FILE.unlink(missing_ok=True)
+
+
+def list_active() -> list[dict]:
+    ensure_dirs()
+    _migrate_legacy_active()
+    threads: list[dict] = []
+    for path in sorted(ACTIVE_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            die(f"failed to read {path}: {exc}")
+        threads.append(_recover_if_stale(data))
+    return threads
+
+
+def resolve_active_thread(ref: str | None) -> dict:
+    threads = list_active()
+    if not threads:
+        die("no active astra thread; start one with `astra start`")
+    if not ref:
+        if len(threads) == 1:
+            return threads[0]
+        listing = ", ".join(f"{t['id']} ({t.get('name') or t['branch']}, {t['status']})" for t in threads)
+        die(f"multiple active astra threads ({len(threads)}); pass --thread <id|name>: {listing}")
+
+    exact = [t for t in threads if ref in (t["id"], t.get("name"), t["branch"])]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        listing = ", ".join(f"{t['id']} ({t['branch']})" for t in exact)
+        die(f"ambiguous thread reference '{ref}': {listing}")
+
+    partial = [
+        t
+        for t in threads
+        if t["id"].startswith(ref)
+        or t["id"].endswith(ref)
+        or (t.get("name") or "").startswith(ref)
+        or t["branch"].startswith(ref)
+        or t["branch"].endswith(ref)
+    ]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        listing = ", ".join(f"{t['id']} ({t['branch']})" for t in partial)
+        die(f"ambiguous thread reference '{ref}': {listing}")
+    listing = ", ".join(f"{t['id']} ({t.get('name') or t['branch']})" for t in threads)
+    die(f"no active astra thread matching '{ref}'; active: {listing}")
+    raise AssertionError("unreachable")
+
+
+def write_active(data: dict) -> None:
+    ensure_dirs()
+    target = active_file_for(data["id"])
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(target)
+
+
+def remove_active(thread_id: str) -> None:
+    active_file_for(thread_id).unlink(missing_ok=True)
+
+
+def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        text=True,
+        capture_output=True,
+    )
+    if check and proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        die(f"git {' '.join(args)} failed: {detail}")
+    return proc
+
+
+def resolve_prompt(prompt_arg: str | None, prompt_file: str | None) -> str:
+    if prompt_file:
+        path = Path(prompt_file)
+        if not path.is_file():
+            die(f"prompt file not found: {prompt_file}")
+        text = path.read_text(encoding="utf-8").strip()
+    elif prompt_arg:
+        text = prompt_arg.strip()
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+    else:
+        text = ""
+    if not text:
+        die("prompt is required (pass positional prompt, --prompt-file, or stdin)")
+    return text
+
+
+def build_backend_command(
+    state: dict,
+    prompt: str,
+    *,
+    is_resume: bool,
+    turn_dir: Path,
+) -> tuple[list[str], str | None]:
+    backend = state["backend"]
+    model = state["model"]
+    worktree = state["worktree"]
+    last_msg_file = turn_dir / "last_message.md"
+    sys_prompt = SYSTEM_PROMPT_FILE.read_text(encoding="utf-8").strip()
+
+    if backend == "pi":
+        cmd = [
+            "pi",
+            "-p",
+            "--no-extensions",
+            "--no-approve",
+            "--model",
+            model,
+            "--session-dir",
+            state["session_dir"],
+            "--append-system-prompt",
+            str(SYSTEM_PROMPT_FILE),
+        ]
+        if state.get("thinking"):
+            cmd.extend(["--thinking", state["thinking"]])
+        if is_resume:
+            cmd.append("--continue")
+        cmd.extend(["--", prompt])
+        return cmd, None
+
+    if backend == "codex":
+        effective_prompt = prompt if is_resume else f"{sys_prompt}\n\n---\n\nTask:\n{prompt}"
+        if is_resume:
+            cmd = ["codex", "exec", "resume"]
+            if state.get("codex_session_id"):
+                cmd.append(state["codex_session_id"])
+            else:
+                cmd.append("--last")
+            cmd.extend([
+                "-m",
+                model,
+                "--json",
+                "-o",
+                str(last_msg_file),
+                "-",
+            ])
+        else:
+            cmd = [
+                "codex",
+                "exec",
+                "-C",
+                worktree,
+                "--add-dir",
+                state["git_common_dir"],
+                "-s",
+                "workspace-write",
+                "-m",
+                model,
+                "--json",
+                "-o",
+                str(last_msg_file),
+                "-",
+            ]
+        return cmd, effective_prompt
+
+    die(f"unsupported backend: {backend}")
+    raise AssertionError("unreachable")
+
+
+def extract_codex_session_id(raw_stdout: str) -> str | None:
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "thread.started" and event.get("thread_id"):
+            return str(event["thread_id"])
+        if event.get("thread_id"):
+            return str(event["thread_id"])
+    return None
+
+
+def collect_worktree_summary(state: dict) -> dict:
+    worktree = Path(state["worktree"])
+    if not worktree.is_dir():
+        return {
+            "commits_ahead": 0,
+            "commits": [],
+            "dirty_files": [],
+            "changed_files": [],
+            "diff_stat": "",
+        }
+
+    wt_status = run_git(worktree, "status", "--short", check=False).stdout.strip()
+    log_out = run_git(
+        worktree,
+        "log",
+        "--oneline",
+        f"{state['base_commit']}..HEAD",
+        check=False,
+    ).stdout.strip()
+    commits = log_out.splitlines() if log_out else []
+    changed_out = run_git(
+        worktree,
+        "diff",
+        "--name-only",
+        state["base_commit"],
+        check=False,
+    ).stdout.strip()
+    stat_out = run_git(
+        worktree,
+        "diff",
+        "--stat",
+        state["base_commit"],
+        check=False,
+    ).stdout.strip()
+    return {
+        "commits_ahead": len(commits),
+        "commits": commits,
+        "dirty_files": wt_status.splitlines() if wt_status else [],
+        "changed_files": changed_out.splitlines() if changed_out else [],
+        "diff_stat": stat_out,
+    }
+
+
+def execute_turn(
+    state: dict,
+    prompt: str,
+    *,
+    is_resume: bool,
+    dry_run: bool,
+    as_json: bool = False,
+) -> int:
+    turn_num = int(state.get("turn", 0)) + 1
+    turn_dir = Path(state["thread_dir"]) / f"turn-{turn_num:03d}"
+    turn_dir.mkdir(parents=True, exist_ok=True)
+    (turn_dir / "prompt.md").write_text(prompt + "\n", encoding="utf-8")
+
+    cmd, stdin_text = build_backend_command(state, prompt, is_resume=is_resume, turn_dir=turn_dir)
+
+    if dry_run:
+        state["turn"] = turn_num
+        state["status"] = "idle"
+        state["last_run_at"] = now_iso()
+        state["last_exit_code"] = 0
+        (turn_dir / "last_message.md").write_text("[dry-run] command not executed\n", encoding="utf-8")
+        write_active(state)
+        print(json.dumps({
+            "dry_run": True,
+            "thread_id": state["id"],
+            "turn": turn_num,
+            "backend": state["backend"],
+            "model": state["model"],
+            "thinking": state.get("thinking"),
+            "cwd": state["worktree"],
+            "branch": state["branch"],
+            "command": cmd,
+        }, indent=2))
+        return 0
+
+    if shutil.which(cmd[0]) is None:
+        die(f"required CLI binary not found on PATH: {cmd[0]}")
+
+    started_monotonic = time.monotonic()
+    state["status"] = "running"
+    state["pid"] = os.getpid()
+    state["turn"] = turn_num
+    state["last_run_at"] = now_iso()
+    write_active(state)
+
+    stdout_path = turn_dir / "stdout.log"
+    stderr_path = turn_dir / "stderr.log"
+    last_msg_path = turn_dir / "last_message.md"
+
+    child: subprocess.Popen[str] | None = None
+
+    def forward_signal(signum: int, _frame) -> None:
+        if child and child.poll() is None:
+            child.terminate()
+        raise SystemExit(128 + signum)
+
+    prev_term = signal.signal(signal.SIGTERM, forward_signal)
+    prev_int = signal.signal(signal.SIGINT, forward_signal)
+
+    exit_code = 1
+    stderr_data = ""
+    try:
+        child = subprocess.Popen(
+            cmd,
+            cwd=state["worktree"],
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        state["pid"] = child.pid
+        write_active(state)
+
+        stdout_data, stderr_data = child.communicate(input=stdin_text)
+        exit_code = child.returncode
+
+        stdout_path.write_text(stdout_data or "", encoding="utf-8")
+        stderr_path.write_text(stderr_data or "", encoding="utf-8")
+
+        if state["backend"] == "pi":
+            last_msg_path.write_text((stdout_data or "").strip() + "\n", encoding="utf-8")
+        else:
+            sid = extract_codex_session_id(stdout_data or "")
+            if sid and not state.get("codex_session_id"):
+                state["codex_session_id"] = sid
+            if not last_msg_path.exists():
+                last_msg_path.write_text("", encoding="utf-8")
+    finally:
+        duration_s = round(time.monotonic() - started_monotonic, 2)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        state["status"] = "idle"
+        state["pid"] = None
+        state["last_exit_code"] = exit_code
+        state["last_duration_s"] = duration_s
+        state["last_finished_at"] = now_iso()
+        write_active(state)
+
+    response_text = last_msg_path.read_text(encoding="utf-8").strip()
+    summary = collect_worktree_summary(state)
+    if as_json:
+        print(json.dumps({
+            "thread_id": state["id"],
+            "turn": turn_num,
+            "backend": state["backend"],
+            "model": state["model"],
+            "thinking": state.get("thinking"),
+            "exit_code": exit_code,
+            "duration_s": duration_s,
+            "worktree": state["worktree"],
+            "branch": state["branch"],
+            "logs": str(turn_dir),
+            "commits_ahead": summary["commits_ahead"],
+            "commits": summary["commits"],
+            "changed_files": summary["changed_files"],
+            "dirty_files": summary["dirty_files"],
+            "diff_stat": summary["diff_stat"],
+            "response": response_text or stderr_data.strip(),
+        }, indent=2))
+        return exit_code
+
+    thinking_label = f", thinking={state['thinking']}" if state.get("thinking") else ""
+    print(
+        f"=== ASTRA THREAD {state['id']} "
+        f"(turn {turn_num}, {state['backend']}:{state['model']}{thinking_label}, "
+        f"exit {exit_code}, {duration_s:.1f}s) ==="
+    )
+    print(f"worktree: {state['worktree']}")
+    print(f"branch:   {state['branch']}")
+    print(f"commits:  {summary['commits_ahead']} ahead | dirty: {len(summary['dirty_files'])}")
+    if summary["changed_files"]:
+        print(f"changed:  {', '.join(summary['changed_files'])}")
+    print(f"logs:     {turn_dir}")
+    print("---")
+    if response_text:
+        print(response_text)
+    elif stderr_data.strip():
+        print(stderr_data.strip())
+    return exit_code
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    repo_input = Path(args.repo).resolve()
+    if not repo_input.exists():
+        die(f"repo path does not exist: {repo_input}")
+
+    repo_root = Path(run_git(repo_input, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    git_common_raw = Path(run_git(repo_root, "rev-parse", "--git-common-dir").stdout.strip())
+    git_common_dir = (git_common_raw if git_common_raw.is_absolute() else (repo_root / git_common_raw)).resolve()
+    base_commit = run_git(repo_root, "rev-parse", args.base).stdout.strip()
+
+    backend = args.backend
+    model = args.model or (DEFAULT_PI_MODEL if backend == "pi" else DEFAULT_CODEX_MODEL)
+    prompt = resolve_prompt(args.prompt, args.prompt_file)
+    context_file = resolve_context_file(repo_root, args.context_file)
+    effective_prompt = (
+        f"Project state context: read `{context_file}` before making changes.\n\n{prompt}"
+        if context_file
+        else prompt
+    )
+
+    short_id = uuid.uuid4().hex[:6]
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    slug = slugify(args.name or prompt[:40])
+    thread_id = f"{timestamp}-{short_id}"
+    branch = f"astra/{slug}-{short_id}"
+    worktree = WORKTREES_DIR / f"{repo_root.name}-{slug}-{short_id}"
+    thread_dir = THREADS_DIR / thread_id
+    session_dir = thread_dir / "pi-sessions"
+
+    with meta_lock():
+        active_threads = list_active()
+        if len(active_threads) >= MAX_CONCURRENT:
+            listing = ", ".join(
+                f"{t['id']} ({t.get('name') or t['branch']}, {t['status']})" for t in active_threads
+            )
+            die(
+                f"maximum concurrent astra threads reached ({len(active_threads)}/{MAX_CONCURRENT}): "
+                f"{listing}. Close one with `astra close --thread <id|name>` first."
+            )
+
+        thread_dir.mkdir(parents=True, exist_ok=True)
+        if backend == "pi":
+            session_dir.mkdir(parents=True, exist_ok=True)
+
+        run_git(repo_root, "worktree", "add", "-b", branch, str(worktree), base_commit)
+
+        state = {
+            "id": thread_id,
+            "name": slug,
+            "backend": backend,
+            "model": model,
+            "thinking": args.thinking,
+            "repo_root": str(repo_root),
+            "git_common_dir": str(git_common_dir),
+            "base_ref": args.base,
+            "base_commit": base_commit,
+            "branch": branch,
+            "worktree": str(worktree),
+            "thread_dir": str(thread_dir),
+            "session_dir": str(session_dir),
+            "context_file": context_file,
+            "initial_brief": " ".join(prompt.splitlines()[:2]).strip()[:240],
+            "codex_session_id": None,
+            "status": "idle",
+            "pid": None,
+            "turn": 0,
+            "created_at": now_iso(),
+            "last_run_at": None,
+            "last_finished_at": None,
+            "last_duration_s": None,
+            "last_exit_code": None,
+        }
+        write_active(state)
+        _thread_lock = acquire_thread_lock(thread_id)
+
+    try:
+        return execute_turn(state, effective_prompt, is_resume=False, dry_run=args.dry_run, as_json=args.json)
+    finally:
+        _thread_lock.close()
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    state = resolve_active_thread(args.thread)
+    _thread_lock = acquire_thread_lock(state["id"])
+    try:
+        # Re-read under thread lock to ensure fresh state.
+        state = resolve_active_thread(state["id"])
+        if state["status"] == "running":
+            die(f"active thread {state['id']} is already running (pid={state.get('pid')})")
+        if not Path(state["worktree"]).is_dir():
+            die(f"worktree missing: {state['worktree']}")
+
+        if args.thinking is not None:
+            state["thinking"] = args.thinking
+            write_active(state)
+
+        prompt = resolve_prompt(args.prompt, args.prompt_file)
+        return execute_turn(state, prompt, is_resume=True, dry_run=args.dry_run, as_json=args.json)
+    finally:
+        _thread_lock.close()
+
+
+def format_status_entry(state: dict) -> dict:
+    summary = collect_worktree_summary(state)
+    return {
+        "id": state["id"],
+        "name": state.get("name"),
+        "status": state["status"],
+        "pid": state["pid"],
+        "backend": state["backend"],
+        "model": state["model"],
+        "thinking": state.get("thinking"),
+        "turn": state["turn"],
+        "repo_root": state["repo_root"],
+        "base_commit": state["base_commit"],
+        "branch": state["branch"],
+        "worktree": state["worktree"],
+        "thread_dir": state["thread_dir"],
+        "context_file": state.get("context_file"),
+        "created_at": state.get("created_at"),
+        "last_run_at": state.get("last_run_at"),
+        "last_finished_at": state.get("last_finished_at"),
+        "last_duration_s": state.get("last_duration_s"),
+        "last_exit_code": state["last_exit_code"],
+        "commits_ahead": summary["commits_ahead"],
+        "changed_files": summary["changed_files"],
+        "dirty_files": summary["dirty_files"],
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if args.thread:
+        state = resolve_active_thread(args.thread)
+        payload = {"active": True, **format_status_entry(state)}
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    threads = list_active()
+    payload = {
+        "active": bool(threads),
+        "active_count": len(threads),
+        "max_concurrent": MAX_CONCURRENT,
+        "threads": [format_status_entry(t) for t in threads],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    state = resolve_active_thread(args.thread)
+    worktree = Path(state["worktree"])
+    if not worktree.is_dir():
+        die(f"worktree missing: {worktree}")
+
+    summary = collect_worktree_summary(state)
+    diff_args = ["diff"]
+    if args.files:
+        diff_args.append("--name-only")
+    elif args.stat:
+        diff_args.append("--stat")
+    diff_args.append(state["base_commit"])
+    if args.paths:
+        diff_args.append("--")
+        diff_args.extend(args.paths)
+
+    diff_out = run_git(worktree, *diff_args, check=False).stdout
+
+    if args.json:
+        print(json.dumps({
+            "thread_id": state["id"],
+            "branch": state["branch"],
+            "base_commit": state["base_commit"],
+            "commits": summary["commits"],
+            "dirty_files": summary["dirty_files"],
+            "changed_files": summary["changed_files"],
+            "diff": diff_out,
+        }, indent=2))
+        return 0
+
+    if args.files:
+        if diff_out.strip():
+            print(diff_out.strip())
+        return 0
+
+    print(f"=== thread: {state['id']} | branch: {state['branch']} (base {state['base_commit'][:12]}) ===")
+    print("--- commits ---")
+    print("\n".join(summary["commits"]) or "(none)")
+    print("--- working tree status ---")
+    print("\n".join(summary["dirty_files"]) or "(clean)")
+    print("--- diff vs base ---")
+    print(diff_out)
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    state = resolve_active_thread(args.thread)
+    worktree = Path(state["worktree"]).resolve()
+    if not worktree.is_dir():
+        die(f"worktree missing: {worktree}")
+
+    target = (worktree / args.path).resolve()
+    try:
+        target.relative_to(worktree)
+    except ValueError:
+        die(f"path escapes active worktree: {args.path}")
+    if not target.is_file():
+        die(f"file not found in worktree: {args.path}")
+
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(1, args.start or 1)
+    end = min(len(lines), args.end or len(lines))
+    for lineno in range(start, end + 1):
+        print(f"{lineno}: {lines[lineno - 1]}")
+    return 0
+
+
+def _close_one(state: dict, *, keep_branch: bool, force: bool) -> dict[str, object]:
+    pid = state.get("pid")
+    if state["status"] == "running" and is_pid_alive(pid):
+        if not force:
+            die(f"active thread {state['id']} is still running (pid={pid}); pass --force to close anyway")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    repo_root = Path(state["repo_root"])
+    worktree = Path(state["worktree"])
+    branch = state["branch"]
+    summary = collect_worktree_summary(state)
+
+    summary_excerpt = ""
+    turn_num = int(state.get("turn", 0))
+    if turn_num > 0:
+        last_msg_file = Path(state["thread_dir"]) / f"turn-{turn_num:03d}" / "last_message.md"
+        if last_msg_file.is_file():
+            summary_excerpt = last_msg_file.read_text(encoding="utf-8", errors="replace").strip()[:500]
+
+    if worktree.exists():
+        wt_args = ["worktree", "remove"]
+        if force:
+            wt_args.append("--force")
+        wt_args.append(str(worktree))
+        run_git(repo_root, *wt_args)
+    run_git(repo_root, "worktree", "prune", check=False)
+
+    kept_branch = keep_branch
+    if not keep_branch:
+        del_flag = "-D" if force else "-d"
+        proc = run_git(repo_root, "branch", del_flag, branch, check=False)
+        if proc.returncode != 0:
+            kept_branch = True
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            print(
+                f"note: kept branch {branch} ({detail}); merge it or run `git -C {repo_root} branch -D {branch}`",
+                file=sys.stderr,
+            )
+
+    append_history({
+        "id": state["id"],
+        "name": state.get("name"),
+        "repo_root": state["repo_root"],
+        "branch": branch,
+        "base_commit": state["base_commit"],
+        "backend": state["backend"],
+        "model": state["model"],
+        "thinking": state.get("thinking"),
+        "context_file": state.get("context_file"),
+        "turns": turn_num,
+        "created_at": state.get("created_at"),
+        "closed_at": now_iso(),
+        "kept_branch": kept_branch,
+        "commits_ahead": summary["commits_ahead"],
+        "commits": summary["commits"],
+        "changed_files": summary["changed_files"],
+        "initial_brief": state.get("initial_brief", ""),
+        "summary_excerpt": summary_excerpt,
+    })
+
+    remove_active(state["id"])
+    payload: dict[str, object] = {
+        "closed": state["id"],
+        "branch": branch,
+        "kept_branch": kept_branch,
+    }
+    if kept_branch:
+        payload["diff_hint"] = f"git diff {state['base_commit'][:12]}..{branch}"
+        payload["merge_hint"] = f"git merge {branch}"
+    return payload
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    with meta_lock():
+        if args.all:
+            threads = list_active()
+            if not threads:
+                print(json.dumps({"closed": [], "note": "no active astra threads"}, indent=2))
+                return 0
+            results = [_close_one(t, keep_branch=args.keep_branch, force=args.force) for t in threads]
+            print(json.dumps({"closed": results}, indent=2))
+            return 0
+
+        threads = list_active()
+        if not threads:
+            print(json.dumps({"closed": None, "note": "no active astra thread"}, indent=2))
+            return 0
+        state = resolve_active_thread(args.thread)
+        payload = _close_one(state, keep_branch=args.keep_branch, force=args.force)
+        print(json.dumps(payload, indent=2))
+        return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    if not HISTORY_FILE.is_file():
+        print("[]" if args.json else "(no astra history yet)")
+        return 0
+
+    repo_filter: str | None = None
+    if args.repo:
+        repo_path = Path(args.repo).resolve()
+        proc = run_git(repo_path, "rev-parse", "--show-toplevel", check=False)
+        repo_filter = str(Path(proc.stdout.strip()).resolve()) if proc.returncode == 0 else str(repo_path)
+
+    entries: list[dict] = []
+    for raw in HISTORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if repo_filter and entry.get("repo_root") != repo_filter:
+            continue
+        entries.append(entry)
+
+    selected = entries[-args.limit :] if args.limit > 0 else entries
+    if args.json:
+        print(json.dumps(selected, indent=2))
+        return 0
+
+    if not selected:
+        print("(no matching astra history)")
+        return 0
+
+    for entry in reversed(selected):
+        closed = (entry.get("closed_at") or entry.get("created_at") or "")[:16].replace("T", " ")
+        branch = entry.get("branch", "?")
+        commits = entry.get("commits_ahead", 0)
+        brief = entry.get("initial_brief") or entry.get("name") or ""
+        if len(brief) > 80:
+            brief = brief[:77] + "..."
+        print(f"{closed}  {branch}  [{commits}c]  {brief}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="astra",
+        description=f"Astra orchestrator for Neon (up to {MAX_CONCURRENT} concurrent threads)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Create a worktree and start a new Astra thread")
+    p_start.add_argument("--repo", default=".", help="Path inside target git repository")
+    p_start.add_argument("--backend", choices=["pi", "codex"], default=DEFAULT_BACKEND)
+    p_start.add_argument("--model", default=None, help="Model override")
+    p_start.add_argument("--thinking", default=None, help="Thinking level (pi only: off, minimal, low, medium, high, xhigh)")
+    p_start.add_argument("--base", default="HEAD", help="Git ref/commit to branch worktree from")
+    p_start.add_argument("--name", default=None, help="Short slug for worktree and branch name")
+    p_start.add_argument(
+        "--context-file",
+        default=None,
+        help="Optional context/spec/research file to instruct Astra to read before making changes",
+    )
+    p_start.add_argument("--prompt-file", default=None, help="Read initial prompt from file")
+    p_start.add_argument("--json", action="store_true", help="Emit structured JSON summary")
+    p_start.add_argument("--dry-run", action="store_true", help="Create worktree and print command without running LLM")
+    p_start.add_argument("prompt", nargs="?", default=None, help="Initial prompt for Astra")
+    p_start.set_defaults(func=cmd_start)
+
+    p_send = sub.add_parser("send", help="Send a follow-up prompt to an active Astra thread")
+    p_send.add_argument("--thread", "-t", default=None, help="Thread id, name, or branch (optional if only 1 active)")
+    p_send.add_argument("--thinking", default=None, help="Override thinking level for this and subsequent turns (pi only)")
+    p_send.add_argument("--prompt-file", default=None, help="Read follow-up prompt from file")
+    p_send.add_argument("--json", action="store_true", help="Emit structured JSON summary")
+    p_send.add_argument("--dry-run", action="store_true", help="Print resume command without running LLM")
+    p_send.add_argument("prompt", nargs="?", default=None, help="Follow-up prompt for Astra")
+    p_send.set_defaults(func=cmd_send)
+
+    p_status = sub.add_parser("status", help="Inspect active Astra threads")
+    p_status.add_argument("--thread", "-t", default=None, help="Inspect a single thread by id, name, or branch")
+    p_status.set_defaults(func=cmd_status)
+
+    p_diff = sub.add_parser("diff", help="Show commits, status, and diff in an active worktree")
+    p_diff.add_argument("--thread", "-t", default=None, help="Thread id, name, or branch (optional if only 1 active)")
+    p_diff.add_argument("--stat", action="store_true", help="Show diffstat instead of full patch")
+    p_diff.add_argument("--files", action="store_true", help="Show changed file paths only")
+    p_diff.add_argument("--json", action="store_true", help="Emit structured JSON diff summary")
+    p_diff.add_argument("paths", nargs="*", help="Optional path filters inside the worktree")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_read = sub.add_parser("read", help="Read a file inside an active worktree")
+    p_read.add_argument("--thread", "-t", default=None, help="Thread id, name, or branch (optional if only 1 active)")
+    p_read.add_argument("path", help="Relative path inside the active worktree")
+    p_read.add_argument("--start", type=int, default=None, help="1-based start line")
+    p_read.add_argument("--end", type=int, default=None, help="1-based end line (inclusive)")
+    p_read.set_defaults(func=cmd_read)
+
+    p_close = sub.add_parser("close", help="Remove a worktree and close an active Astra thread")
+    p_close.add_argument("--thread", "-t", default=None, help="Thread id, name, or branch (optional if only 1 active)")
+    p_close.add_argument("--all", action="store_true", help="Close all active Astra threads")
+    p_close.add_argument("--keep-branch", action="store_true", help="Do not delete the astra/* branch")
+    p_close.add_argument("--force", action="store_true", help="Force removal even if running, dirty, or unmerged")
+    p_close.set_defaults(func=cmd_close)
+
+    p_history = sub.add_parser("history", help="Show recent closed Astra threads")
+    p_history.add_argument("--repo", default=None, help="Filter history to a specific repository")
+    p_history.add_argument("--limit", type=int, default=10, help="Maximum entries to show (default 10)")
+    p_history.add_argument("--json", action="store_true", help="Emit structured JSON array")
+    p_history.set_defaults(func=cmd_history)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

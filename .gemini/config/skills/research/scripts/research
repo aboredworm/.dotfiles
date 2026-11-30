@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Stateless Level-1 evidence-acquisition CLI writing artifacts to .research/<slug>/."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+PROMPT_FILE = Path(__file__).resolve().parent.parent / "references" / "researcher_prompt.md"
+
+DEFAULT_BACKEND = os.environ.get("RESEARCH_BACKEND", "agy")
+DEFAULT_AGY_MODEL = os.environ.get("RESEARCH_AGY_MODEL", "gemini-4-hydrogen-medium")
+DEFAULT_PI_MODEL = os.environ.get("RESEARCH_PI_MODEL", "openai-codex/gpt-6.2-astra")
+DEFAULT_CODEX_MODEL = os.environ.get("RESEARCH_CODEX_MODEL", "gpt-6.2-astra")
+
+STRIP_ENV_PREFIXES = (
+    "AWS_",
+    "AZURE_",
+    "CLOUDFLARE_",
+    "DATABASE_",
+    "DB_",
+    "GCP_",
+    "GH_",
+    "GITHUB_",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "NPM_TOKEN",
+    "PG",
+    "POSTGRES_",
+    "REDIS_",
+    "S3_",
+    "STRIPE_",
+    "SUPABASE_",
+    "VERCEL_",
+)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", text.strip().lower()).strip("-._")
+    return slug[:48] or "topic"
+
+
+def resolve_repo_root(start: Path) -> Path:
+    proc = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve()
+    return start.resolve()
+
+
+def resolve_query(query_opt: str | None, query_pos: str | None, query_file: str | None) -> str:
+    if query_file:
+        path = Path(query_file)
+        if not path.is_file():
+            die(f"query file not found: {query_file}")
+        text = path.read_text(encoding="utf-8").strip()
+    elif query_opt:
+        text = query_opt.strip()
+    elif query_pos:
+        text = query_pos.strip()
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+    else:
+        text = ""
+    if not text:
+        die("query is required (pass --query, positional query, --query-file, or stdin)")
+    return text
+
+
+def sanitized_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in list(env):
+        if any(key == prefix or key.startswith(prefix) for prefix in STRIP_ENV_PREFIXES):
+            env.pop(key, None)
+    return env
+
+
+def build_prompt(query: str, output_dir: Path, extra_criteria: str | None) -> str:
+    instructions = PROMPT_FILE.read_text(encoding="utf-8").strip()
+    parts = [
+        instructions,
+        "---",
+        f"Output directory (current working directory): {output_dir}",
+        f"Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+        f"Research query:\n{query}",
+    ]
+    if extra_criteria:
+        parts.append(f"Additional requirements / deliverables:\n{extra_criteria.strip()}")
+    return "\n\n".join(parts)
+
+
+def build_command(backend: str, model: str, prompt: str, timeout_s: int) -> tuple[list[str], str | None]:
+    if backend == "agy":
+        cmd = [
+            "agy",
+            "--mode",
+            "auto",
+            "--disable-slash-commands",
+            "--model",
+            model,
+            "--print-timeout",
+            f"{timeout_s}s",
+            "-p",
+            prompt,
+        ]
+        return cmd, None
+    if backend == "pi":
+        cmd = [
+            "pi",
+            "-p",
+            "--no-extensions",
+            "--no-approve",
+            "--model",
+            model,
+            "--",
+            prompt,
+        ]
+        return cmd, None
+    if backend == "codex":
+        cmd = [
+            "codex",
+            "exec",
+            "-s",
+            "workspace-write",
+            "-m",
+            model,
+            "-",
+        ]
+        return cmd, prompt
+    die(f"unsupported backend: {backend}")
+    raise AssertionError("unreachable")
+
+
+def list_packet_files(output_dir: Path) -> list[str]:
+    files: list[str] = []
+    for path in sorted(output_dir.rglob("*")):
+        if path.is_file():
+            files.append(str(path.relative_to(output_dir)))
+    return files
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="research",
+        description="Stateless evidence-acquisition CLI writing packets to .research/<slug>/",
+    )
+    parser.add_argument("--query", "-q", default=None, help="Research query / scope")
+    parser.add_argument("--query-file", default=None, help="Read research query from file")
+    parser.add_argument("--name", "-n", default=None, help="Subfolder slug under .research/")
+    parser.add_argument("--output", "-o", default=None, help="Explicit output directory (defaults to <repo>/.research/<slug>)")
+    parser.add_argument("--repo", default=".", help="Repository or base directory (default: .)")
+    parser.add_argument("--criteria", default=None, help="Extra deliverables or extraction criteria")
+    parser.add_argument("--backend", choices=["agy", "pi", "codex"], default=DEFAULT_BACKEND)
+    parser.add_argument("--model", default=None, help="Model override")
+    parser.add_argument("--timeout", type=int, default=300, help="Timeout in seconds (default: 300)")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON summary")
+    parser.add_argument("--dry-run", action="store_true", help="Scaffold output directory and print command without running LLM")
+    parser.add_argument("positional_query", nargs="?", default=None, help="Research query (if --query omitted)")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    query = resolve_query(args.query, args.positional_query, args.query_file)
+    repo_root = resolve_repo_root(Path(args.repo))
+    slug = slugify(args.name or query[:48])
+
+    if args.output:
+        out_path = Path(args.output)
+        output_dir = out_path.resolve() if out_path.is_absolute() else (repo_root / out_path).resolve()
+    else:
+        output_dir = (repo_root / ".research" / slug).resolve()
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "data").mkdir(exist_ok=True)
+    (output_dir / "sources").mkdir(exist_ok=True)
+
+    backend = args.backend
+    if args.model:
+        model = args.model
+    elif backend == "agy":
+        model = DEFAULT_AGY_MODEL
+    elif backend == "pi":
+        model = DEFAULT_PI_MODEL
+    else:
+        model = DEFAULT_CODEX_MODEL
+
+    full_prompt = build_prompt(query, output_dir, args.criteria)
+    cmd, stdin_text = build_command(backend, model, full_prompt, args.timeout)
+
+    if args.dry_run:
+        display_cmd = [*cmd[:-1], "<prompt>"] if backend in ("agy", "pi") else cmd
+        print(json.dumps({
+            "dry_run": True,
+            "backend": backend,
+            "model": model,
+            "output_dir": str(output_dir),
+            "query": query,
+            "command": display_cmd,
+        }, indent=2))
+        return 0
+
+    if shutil.which(cmd[0]) is None:
+        die(f"required CLI binary not found on PATH: {cmd[0]}")
+
+    started = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(output_dir),
+        env=sanitized_env(),
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        timeout=args.timeout + 30 if args.timeout > 0 else None,
+    )
+    duration_s = round(time.monotonic() - started, 2)
+    files = list_packet_files(output_dir)
+    response_text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+
+    if args.json:
+        print(json.dumps({
+            "output_dir": str(output_dir),
+            "query": query,
+            "backend": backend,
+            "model": model,
+            "exit_code": proc.returncode,
+            "duration_s": duration_s,
+            "files": files,
+            "response": response_text,
+        }, indent=2))
+        return proc.returncode
+
+    print(f"=== RESEARCH PACKET ({backend}:{model}, exit {proc.returncode}, {duration_s:.1f}s) ===")
+    print(f"output: {output_dir}")
+    print(f"files:  {', '.join(files) if files else '(none)'}")
+    print("---")
+    if response_text:
+        print(response_text)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

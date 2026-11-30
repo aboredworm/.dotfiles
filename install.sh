@@ -169,10 +169,16 @@ for path in \
   .local/bin/tmux-sessionizer \
   .local/bin/tmux-background \
   .local/bin/nvim-notes \
+  .local/bin/neon \
+  .gemini/config/skills/astra \
+  .gemini/config/skills/research \
   .pi/agent/APPEND_SYSTEM.md \
   .pi/agent/settings.json; do
   link_path "$path"
 done
+
+link_item "$REPO_DIR/.gemini/config/skills/astra/scripts/astra" "$TARGET_HOME/.local/bin/astra" ".local/bin/astra"
+link_item "$REPO_DIR/.gemini/config/skills/research/scripts/research" "$TARGET_HOME/.local/bin/research" ".local/bin/research"
 
 link_item "$REPO_DIR/.config/tmux/tmux.conf" "$TARGET_HOME/.tmux.conf" ".tmux.conf"
 link_path zshrc

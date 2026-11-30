@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: neon [agy flags...] [initial task...]
+
+Launch Antigravity (agy) as the Neon orchestrator defaulting to the Astra skill
+and repo-local long-term state (AGENTS.md, docs/state.md, astra history).
+
+Examples:
+  neon                              # Orient on current repo state (default: --effort high)
+  neon "implement X with medium"    # Orient and start working on a specific task
+  neon -c                           # Continue the most recent agy conversation (pass-through)
+  neon --effort medium "debug Y"    # Override effort alongside an initial task
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+case "${1:-}" in
+  acp|agent|agents|changelog|conversations|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+    exec agy "$@"
+    ;;
+esac
+
+has_effort=false
+for arg in "$@"; do
+  case "$arg" in
+    --effort|--effort=*)
+      has_effort=true
+      ;;
+  esac
+done
+
+default_flags=()
+if [[ "$has_effort" == false ]]; then
+  default_flags+=(--effort high)
+fi
+
+# Pass straight through when resuming/continuing or running explicit prompt modes.
+for arg in "$@"; do
+  case "$arg" in
+    -c|--continue|-r|--resume|--conversation|-i|--prompt-interactive|-p|--print|--prompt)
+      exec agy "${default_flags[@]}" "$@"
+      ;;
+  esac
+done
+
+agy_flags=("${default_flags[@]}")
+prompt_parts=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --)
+      shift
+      prompt_parts+=("$@")
+      break
+      ;;
+    --add-dir|--agent|--effort|--input-format|--json-schema|--log-file|--mode|--model|--output-format|--print-timeout|--project|--settings)
+      agy_flags+=("$1" "${2:-}")
+      shift 2
+      ;;
+    -*)
+      agy_flags+=("$1")
+      shift
+      ;;
+    *)
+      prompt_parts+=("$1")
+      shift
+      ;;
+  esac
+done
+
+bootstrap=$'Use the astra skill as the default workflow for implementation and debugging in this repository.\n'
+bootstrap+=$'First, quickly orient yourself on the current repo state by checking:\n'
+bootstrap+=$'- AGENTS.md and docs/state.md (or .agents/state.md) if present\n'
+bootstrap+=$'- git status -sb and git log -n 5 --oneline\n'
+bootstrap+=$'- astra status and astra history --repo . --limit 5\n'
+
+if [[ ${#prompt_parts[@]} -gt 0 ]]; then
+  user_task="${prompt_parts[*]}"
+  full_prompt="${bootstrap}"$'\n'"Then address this request: ${user_task}"
+else
+  full_prompt="${bootstrap}"$'\n'"Summarize the current state concisely (including any active Astra thread or unmerged Astra branches) and ask what we should tackle next."
+fi
+
+exec agy "${agy_flags[@]}" -i "$full_prompt"
