@@ -11,12 +11,12 @@ cd ~/.dotfiles-debian-headless
 ./install.sh --dry-run
 ```
 
-On a new server, after the branch is published:
+On a new server:
 
 ```sh
 sudo apt-get update
 sudo apt-get install git curl ca-certificates
-git clone --branch debian/headless https://github.com/moore-andrew05/.dotfiles.git ~/projects/dotfiles
+git clone --branch debian/headless https://github.com/aboredworm/.dotfiles.git ~/projects/dotfiles
 cd ~/projects/dotfiles
 ./install.sh --dry-run
 ```
