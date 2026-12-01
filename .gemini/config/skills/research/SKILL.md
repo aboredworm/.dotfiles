@@ -14,12 +14,12 @@ Use this skill to offload web research, document downloading, and source extract
 ## Role & Ownership
 
 - **Default owners:** Neon for requirements/domain research; Astra for implementation-specific API/spec research. Both can invoke `research` directly.
-- **Stateless & isolated:** Runs with `cwd` locked to `.research/<slug>/` (not the repo root) and strips common cloud/database/token environment variables so untrusted web content stays isolated from your codebase and credentials.
+- **Output scope:** Starts in `.research/<slug>/` and strips selected credential variables. This does not restrict filesystem access; the backend's sandbox and permissions still apply.
 - **Evidence, not architecture:** The researcher gathers, downloads, cites, and organizes evidence. Neon and Astra still make design and implementation decisions.
 
 ## Helper CLI
 
-Run `research` (symlinked in `~/.local/bin/research` -> `/home/amoore/.gemini/config/skills/research/scripts/research`) with `BypassSandbox: true` (needs network access and writes to `.research/<slug>/`):
+Run `research` from `~/.local/bin`. It needs network access and writes to `.research/<slug>/`:
 
 ```bash
 research \

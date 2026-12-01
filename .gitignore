@@ -1,23 +1,23 @@
-# Credentials and changing Pi state
-.pi/agent/auth.json
-.pi/agent/models-store.json
-.pi/agent/sessions/
-.pi/agent/npm/
+/.codex/
+/.pi/*
+!/.pi/agent/
+/.pi/agent/*
+!/.pi/agent/APPEND_SYSTEM.md
+!/.pi/agent/settings.json
+/.gemini/*
+!/.gemini/config/
+/.gemini/config/*
+!/.gemini/config/skills/
+/.gemini/config/skills/*
+!/.gemini/config/skills/astra/
+!/.gemini/config/skills/research/
 
-# Local editor/runtime files
-.config/nvim/.git/
-.config/nvim/.venv/
-.config/nvim/.local/
-.config/nvim/.jupyter/
-.config/nvim/.nvimlog
-.config/nvim/**/__pycache__/
+/.config/dotfiles/bash.local
+/.config/nvim/
+/.dotfiles-backup/
+/.research/
+/.secrets/
+/.ssh/
+.env
+.env.*
 *.py[cod]
-
-# Machine-local display identifier
-/.config/aerospace/display-uuid
-
-# Machine-generated MPD state
-.config/mpd/mpd.db
-.config/mpd/mpd.log
-.config/mpd/mpd.pid
-.config/mpd/mpdstate

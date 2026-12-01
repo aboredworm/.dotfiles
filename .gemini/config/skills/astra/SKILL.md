@@ -16,11 +16,11 @@ Use this skill when Neon (Antigravity / `agy`) delegates implementation or debug
 2. **Astra is the sole persistent worker role.** Astra implements, debugs, and verifies inside its own git worktree and reports back to Neon.
 3. **Prefer the lowest capable tool level.** Both Neon and Astra should prefer deterministic CLI tools (Level 0: tests, linters, diff/stat filters, Playwright CLI) and stateless specialist helpers (Level 1: research or visual-inspection CLIs when available) before spending frontier inference (Level 2).
 4. **Up to 3 concurrent Astra threads.** Up to 3 active threads may run in parallel across `agy` (configurable via `ASTRA_MAX_CONCURRENT`, default `3`). Each thread gets its own isolated worktree, branch, session, and per-thread lock. When only 1 thread is active, `--thread` can be omitted; when multiple threads are active, pass `--thread <id|name|branch>`.
-5. **Self-contained worktrees + persistent state.** Worktrees live in `/tmp/astra/worktrees/` on branch `astra/<slug>-<id>`. Active thread metadata, thread logs, and `history.jsonl` persist across reboots in `~/.local/state/astra/` (override with `ASTRA_HOME` for isolated runs).
+5. **Persistent state and worktrees.** Worktrees live under `~/.local/state/astra/worktrees/` on branch `astra/<slug>-<id>`. Thread metadata, logs, and `history.jsonl` live in the same state directory. Set `ASTRA_HOME` to use a separate state and worktree root.
 
 ## Helper CLI
 
-Run `astra` (symlinked in `~/.local/bin/astra` -> `/home/amoore/.gemini/config/skills/astra/scripts/astra`):
+Run `astra` from `~/.local/bin`:
 
 ### Commands
 

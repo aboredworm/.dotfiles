@@ -1,0 +1,16 @@
+# Debian 13 packages for the SSH shell and agent workflows.
+bash-completion
+btop
+bubblewrap
+ca-certificates
+curl
+fd-find
+fzf
+git
+ncurses-bin
+ncurses-term
+neovim
+python3
+ripgrep
+tmux
+zoxide

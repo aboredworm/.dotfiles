@@ -1,233 +1,161 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-TARGET_HOME="${DOTFILES_HOME:-$HOME}"
-PROFILE=""
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+TARGET_HOME="$(realpath -m -- "${DOTFILES_HOME:-$HOME}")"
+BACKUP_ROOT="$TARGET_HOME/.dotfiles-backup/$(date +%Y%m%d-%H%M%S)-$$"
+BACKUP_READY=0
 DRY_RUN=0
 INSTALL_PACKAGES=0
-INSTALL_MINILAUNCH=0
-BACKUP_ROOT="$TARGET_HOME/.dotfiles-backup/$(date +%Y%m%d-%H%M%S)-$$"
 
 usage() {
-  cat <<'EOF'
-Usage: ./install.sh [options]
+  printf '%s\n' \
+    'Usage: ./install.sh [--dry-run] [--packages]' \
+    'Link the Debian headless dotfiles and seed missing agent settings.' \
+    '  --dry-run   Preview changes without writing files or running APT' \
+    '  --packages  Install Debian packages from packages.txt'
+}
 
-Options:
-  --profile NAME   Select macos, archlinux, or common (default: detect OS)
-  --packages       Install packages, plus MiniLaunch and its font on macOS
-  --minilaunch     Install MiniLaunch and its font without other packages (macOS)
-  --dry-run        Show links and backups without changing files
-  -h, --help       Show this help
-EOF
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
 }
 
 while (($#)); do
   case "$1" in
-    --profile)
-      [[ $# -ge 2 ]] || { echo "Missing profile after --profile" >&2; exit 2; }
-      PROFILE="$2"
-      shift 2
-      ;;
-    --packages)
-      INSTALL_PACKAGES=1
-      shift
-      ;;
-    --minilaunch)
-      INSTALL_MINILAUNCH=1
-      shift
-      ;;
-    --dry-run)
-      DRY_RUN=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      usage >&2
-      exit 2
-      ;;
+    --dry-run) DRY_RUN=1 ;;
+    --packages) INSTALL_PACKAGES=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "Unknown option: $1" ;;
   esac
+  shift
 done
 
-if [[ -z "$PROFILE" ]]; then
-  case "$(uname -s)" in
-    Darwin) PROFILE=macos ;;
-    Linux)
-      if [[ -f /etc/arch-release ]]; then PROFILE=archlinux; else PROFILE=common; fi
-      ;;
-    *) PROFILE=common ;;
-  esac
-fi
+[[ "$TARGET_HOME" != "$REPO_DIR" ]] || die 'Keep the checkout in a subdirectory of your home or elsewhere.'
+[[ ! -e "$TARGET_HOME" || -d "$TARGET_HOME" ]] || die "Not a directory: $TARGET_HOME"
 
-case "$PROFILE" in
-  macos|archlinux|common) ;;
-  *) echo "Unknown profile: $PROFILE" >&2; exit 2 ;;
-esac
-if [[ "$INSTALL_MINILAUNCH" -eq 1 && "$PROFILE" != macos ]]; then
-  echo '--minilaunch requires the macos profile.' >&2
-  exit 2
-fi
-if [[ "$INSTALL_PACKAGES" -eq 1 && "$PROFILE" == macos ]]; then
-  INSTALL_MINILAUNCH=1
-fi
+exists() {
+  [[ -e "$1" || -L "$1" ]]
+}
 
-link_item() {
-  local source="$1" target="$2" relative="$3" backup
+linked() {
+  [[ -L "$2" && "$(readlink -- "$2")" == "$1" ]]
+}
 
-  if [[ ! -e "$source" ]]; then
-    echo "Missing source: $source" >&2
-    return 1
-  fi
+manifest() {
+  local path
+  for path in \
+    .config/dotfiles/environment.sh \
+    .bashrc \
+    .profile \
+    .config/git/ignore \
+    .config/tmux/tmux.conf \
+    .local/bin/tmux-sessionizer \
+    .local/bin/neon \
+    .gemini/config/skills/astra \
+    .gemini/config/skills/research; do
+    "$1" link "$path" "$path"
+  done
 
-  if [[ -L "$target" ]] && [[ "$(readlink "$target")" == "$source" ]]; then
-    echo "Already linked: $target"
-    return 0
-  fi
+  "$1" link .config/tmux/tmux.conf .tmux.conf
+  "$1" link .gemini/config/skills/astra/scripts/astra .local/bin/astra
+  "$1" link .gemini/config/skills/research/scripts/research .local/bin/research
+  "$1" seed .pi/agent/settings.json .pi/agent/settings.json
+  "$1" seed .pi/agent/APPEND_SYSTEM.md .pi/agent/APPEND_SYSTEM.md
+  "$1" seed defaults/codex.toml .codex/config.toml
+}
 
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    if [[ -e "$target" || -L "$target" ]]; then
-      printf 'Would back up %s to %s\n' "$target" "$BACKUP_ROOT/$relative"
+check_parents() {
+  local parent="${1%/*}"
+  while [[ "$parent" != "$TARGET_HOME" ]]; do
+    if [[ -L "$parent" ]] || { [[ -e "$parent" ]] && [[ ! -d "$parent" ]]; }; then
+      die "Expected a real directory at $parent (for $1)"
     fi
-    printf 'Would link %s -> %s\n' "$target" "$source"
-    return 0
-  fi
-
-  mkdir -p "$(dirname "$target")"
-  if [[ -e "$target" || -L "$target" ]]; then
-    backup="$BACKUP_ROOT/$relative"
-    mkdir -p "$(dirname "$backup")"
-    mv "$target" "$backup"
-    printf 'Backed up %s to %s\n' "$target" "$backup"
-  fi
-  ln -s "$source" "$target"
-  printf 'Linked %s -> %s\n' "$target" "$source"
+    parent="${parent%/*}"
+  done
 }
 
-link_path() {
-  local relative="$1"
-  link_item "$REPO_DIR/$relative" "$TARGET_HOME/$relative" "$relative"
-}
+check_item() {
+  local mode="$1" source="$REPO_DIR/$2" target="$TARGET_HOME/$3"
 
-install_nvim_files() {
-  local source relative
-  if [[ -e "$TARGET_HOME/.config/nvim/.git" ]]; then
-    echo "Skipping Neovim: $TARGET_HOME/.config/nvim is already a Git repository"
+  [[ -e "$source" ]] || die "Missing source: $source"
+  if [[ "$mode" == seed ]] && exists "$target"; then
     return 0
   fi
-  while IFS= read -r -d '' source; do
-    relative="${source#"$REPO_DIR/"}"
-    link_path "$relative"
-  done < <(find "$REPO_DIR/.config/nvim" \
-    \( -name .git -o -name .venv -o -name .local -o -name .jupyter -o -name __pycache__ \) -prune \
-    -o -type f ! -name .nvimlog -print0)
+  check_parents "$target"
+  [[ "$REPO_DIR/" != "$target/"* ]] || die "Checkout is inside target path: $target"
+  if exists "$target" && ! linked "$source" "$target"; then
+    check_parents "$BACKUP_ROOT"
+  fi
 }
 
 install_packages() {
-  case "$PROFILE" in
-    macos)
-      command -v brew >/dev/null 2>&1 || { echo "Homebrew is required for --packages" >&2; exit 1; }
-      brew tap nikitabobko/tap
-      if brew command trust >/dev/null 2>&1; then
-        brew trust --cask nikitabobko/tap/aerospace
-      fi
-      brew bundle install --no-upgrade --file="$REPO_DIR/Brewfile"
-      ;;
-    archlinux)
-      command -v pacman >/dev/null 2>&1 || { echo "pacman is required for --packages" >&2; exit 1; }
-      local -a packages=()
-      while IFS= read -r package || [[ -n "$package" ]]; do
-        [[ -z "$package" || "$package" == \#* ]] || packages+=("$package")
-      done < "$REPO_DIR/platforms/archlinux/packages.txt"
-      ((${#packages[@]})) || return 0
-      sudo pacman -S --needed "${packages[@]}"
-      ;;
-    common)
-      echo "No package manifest for this OS. Install dependencies manually." >&2
-      exit 1
-      ;;
-  esac
+  local -a packages
+  mapfile -t packages < <(grep -Ev '^(#|[[:space:]]*$)' "$REPO_DIR/packages.txt")
+  ((${#packages[@]} > 0)) || die 'No packages found in packages.txt'
+  if ((DRY_RUN)); then
+    printf 'Would install Debian packages: %s\n' "${packages[*]}"
+    return
+  fi
+  if ! ( . /etc/os-release && [[ "${ID:-}" == debian ]] ); then
+    die '--packages requires Debian; install dependencies separately on other systems.'
+  fi
+  sudo apt-get install --no-install-recommends --no-upgrade "${packages[@]}"
 }
 
-if [[ "$INSTALL_PACKAGES" -eq 1 ]]; then
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "Dry run: skipping package installation"
-  else
-    install_packages
+backup_item() {
+  local target="$1" backup="$BACKUP_ROOT/$2"
+  if ((!BACKUP_READY)); then
+    mkdir -p -- "${BACKUP_ROOT%/*}"
+    mkdir -m 700 -- "$BACKUP_ROOT"
+    BACKUP_READY=1
   fi
+  mkdir -p -- "${backup%/*}"
+  mv -T -- "$target" "$backup"
+  printf 'Backed up %s to %s\n' "$target" "$backup"
+}
+
+install_item() {
+  local mode="$1" source="$REPO_DIR/$2" target="$TARGET_HOME/$3"
+
+  if [[ "$mode" == seed ]]; then
+    if exists "$target"; then
+      printf 'Kept existing %s\n' "$target"
+    elif ((DRY_RUN)); then
+      printf 'Would seed %s from %s\n' "$target" "$source"
+    else
+      mkdir -p -- "${target%/*}"
+      install -m 600 -- "$source" "$target"
+      printf 'Seeded %s from %s\n' "$target" "$source"
+    fi
+  elif linked "$source" "$target"; then
+    printf 'Already linked: %s\n' "$target"
+  elif ((DRY_RUN)); then
+    if exists "$target"; then
+      printf 'Would back up %s to %s\n' "$target" "$BACKUP_ROOT/$3"
+    fi
+    printf 'Would link %s -> %s\n' "$target" "$source"
+  else
+    if exists "$target"; then
+      backup_item "$target" "$3"
+    fi
+    mkdir -p -- "${target%/*}"
+    ln -sT -- "$source" "$target"
+    printf 'Linked %s -> %s\n' "$target" "$source"
+  fi
+}
+
+manifest check_item
+if ((INSTALL_PACKAGES)); then
+  install_packages
 fi
 
-for path in \
-  .zshrc \
-  .p10k.zsh \
-  .config/btop/btop.conf \
-  .config/git/ignore \
-  .config/tmux/tmux.conf \
-  .local/bin/tmux-sessionizer \
-  .local/bin/tmux-background \
-  .local/bin/nvim-notes \
-  .local/bin/neon \
-  .gemini/config/skills/astra \
-  .gemini/config/skills/research \
-  .pi/agent/APPEND_SYSTEM.md \
-  .pi/agent/settings.json; do
-  link_path "$path"
-done
+umask 077
+manifest install_item
 
-link_item "$REPO_DIR/.gemini/config/skills/astra/scripts/astra" "$TARGET_HOME/.local/bin/astra" ".local/bin/astra"
-link_item "$REPO_DIR/.gemini/config/skills/research/scripts/research" "$TARGET_HOME/.local/bin/research" ".local/bin/research"
-
-link_item "$REPO_DIR/.config/tmux/tmux.conf" "$TARGET_HOME/.tmux.conf" ".tmux.conf"
-link_path zshrc
-install_nvim_files
-
-case "$PROFILE" in
-  macos)
-    for path in \
-      Brewfile \
-      .config/aerospace/aerospace.toml \
-      .config/aerospace/assign-startup-workspaces.sh \
-      .config/aerospace/toggle-second-display.sh \
-      .config/minilaunch/config \
-      .config/alacritty/alacritty.toml \
-      .config/ghostty/config.ghostty \
-      .config/karabiner/karabiner.json \
-      .config/mpd/mpd.conf \
-      .config/rmpc/config.ron; do
-      link_path "$path"
-    done
-    ;;
-  archlinux)
-    for path in \
-      .config/alacritty/alacritty.toml \
-      .config/hypr/hyprland.conf \
-      .config/hypr/hyprpaper.conf \
-      .config/hypr/hyprshade.toml \
-      .config/hypr/nightlight.sh \
-      .config/tofi/config \
-      .config/tofi/colors/colors \
-      .config/tofi/colors/template.colors \
-      .config/waybar/config.jsonc \
-      .config/waybar/style.css \
-      .config/VSCodium/User/settings.json \
-      .local/bin/start-media-server; do
-      link_item "$REPO_DIR/platforms/archlinux/$path" "$TARGET_HOME/$path" "platforms/archlinux/$path"
-    done
-    ;;
-esac
-
-if [[ "$INSTALL_MINILAUNCH" -eq 1 ]]; then
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    DOTFILES_HOME="$TARGET_HOME" "$REPO_DIR/scripts/install-minilaunch.sh" --dry-run
-  else
-    DOTFILES_HOME="$TARGET_HOME" DOTFILES_BACKUP_ROOT="$BACKUP_ROOT" "$REPO_DIR/scripts/install-minilaunch.sh"
-  fi
+if exists "$TARGET_HOME/.bash_profile" || exists "$TARGET_HOME/.bash_login"; then
+  printf 'Bash prefers .bash_profile or .bash_login over .profile; have your login file source ~/.profile.\n'
 fi
-
-printf 'Installed dotfiles profile: %s\n' "$PROFILE"
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo 'Dry run complete; no files changed.'
+if ((DRY_RUN)); then
+  printf 'Dry run complete; no files changed.\n'
 fi
