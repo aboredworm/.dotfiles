@@ -37,7 +37,7 @@ HISTORY_FILE = ASTRA_STATE_DIR / "history.jsonl"
 SYSTEM_PROMPT_FILE = Path(__file__).resolve().parent.parent / "references" / "system_prompt.md"
 
 MAX_CONCURRENT = max(1, int(os.environ.get("ASTRA_MAX_CONCURRENT", "3")))
-DEFAULT_BACKEND = os.environ.get("ASTRA_BACKEND", "pi")
+DEFAULT_BACKEND = os.environ.get("ASTRA_BACKEND", "codex")
 DEFAULT_PI_MODEL = os.environ.get("ASTRA_PI_MODEL", "openai-codex/gpt-6.2-astra")
 DEFAULT_CODEX_MODEL = os.environ.get("ASTRA_CODEX_MODEL", "gpt-6.2-astra")
 
@@ -271,20 +271,17 @@ def build_backend_command(
 
     if backend == "codex":
         effective_prompt = prompt if is_resume else f"{sys_prompt}\n\n---\n\nTask:\n{prompt}"
+        effort_args: list[str] = []
+        if state.get("thinking"):
+            codex_effort = "none" if state["thinking"] == "off" else state["thinking"]
+            effort_args = ["-c", f'model_reasoning_effort="{codex_effort}"']
         if is_resume:
-            cmd = ["codex", "exec", "resume"]
+            cmd = ["codex", "exec", "resume", *effort_args, "-m", model, "--json", "-o", str(last_msg_file)]
             if state.get("codex_session_id"):
                 cmd.append(state["codex_session_id"])
             else:
                 cmd.append("--last")
-            cmd.extend([
-                "-m",
-                model,
-                "--json",
-                "-o",
-                str(last_msg_file),
-                "-",
-            ])
+            cmd.append("-")
         else:
             cmd = [
                 "codex",
@@ -295,6 +292,7 @@ def build_backend_command(
                 state["git_common_dir"],
                 "-s",
                 "workspace-write",
+                *effort_args,
                 "-m",
                 model,
                 "--json",
@@ -875,7 +873,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--repo", default=".", help="Path inside target git repository")
     p_start.add_argument("--backend", choices=["pi", "codex"], default=DEFAULT_BACKEND)
     p_start.add_argument("--model", default=None, help="Model override")
-    p_start.add_argument("--thinking", default=None, help="Thinking level (pi only: off, minimal, low, medium, high, xhigh)")
+    p_start.add_argument(
+        "--thinking",
+        default=None,
+        help="Thinking / reasoning effort level (off, minimal, low, medium, high, xhigh, max)",
+    )
     p_start.add_argument("--base", default="HEAD", help="Git ref/commit to branch worktree from")
     p_start.add_argument("--name", default=None, help="Short slug for worktree and branch name")
     p_start.add_argument(
@@ -891,7 +893,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_send = sub.add_parser("send", help="Send a follow-up prompt to an active Astra thread")
     p_send.add_argument("--thread", "-t", default=None, help="Thread id, name, or branch (optional if only 1 active)")
-    p_send.add_argument("--thinking", default=None, help="Override thinking level for this and subsequent turns (pi only)")
+    p_send.add_argument(
+        "--thinking",
+        default=None,
+        help="Override thinking / reasoning effort level for this and subsequent turns",
+    )
     p_send.add_argument("--prompt-file", default=None, help="Read follow-up prompt from file")
     p_send.add_argument("--json", action="store_true", help="Emit structured JSON summary")
     p_send.add_argument("--dry-run", action="store_true", help="Print resume command without running LLM")

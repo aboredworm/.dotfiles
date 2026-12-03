@@ -37,7 +37,7 @@ Run `astra` from `~/.local/bin`:
      --name <short-slug> \
      [--backend pi|codex] \
      [--model <model>] \
-     [--thinking off|minimal|low|medium|high|xhigh] \
+     [--thinking off|minimal|low|medium|high|xhigh|max] \
      [--base <ref>] \
      [--context-file <relpath>] \
      [--prompt-file <path>] \
@@ -45,8 +45,8 @@ Run `astra` from `~/.local/bin`:
      [--dry-run] \
      "<clear task specification>"
    ```
-   - Defaults to `pi` with `openai-codex/gpt-6.2-astra` (`--backend codex` uses `gpt-6.2-astra`).
-   - `--thinking` is `pi`-only; set it explicitly (e.g., `low` or `medium` for small/focused tasks, `high` for complex debugging).
+   - Defaults to `codex` with `gpt-6.2-astra` (`--backend pi` uses `openai-codex/gpt-6.2-astra`).
+   - `--thinking` works on both `codex` (forwarded as `-c model_reasoning_effort="<level>"`, mapping `off` to `none`) and `pi` (`--thinking <level>`); set it explicitly (e.g., `low` or `medium` for small/focused tasks, `high` for complex debugging, `max` for security reviews).
    - Optional `--context-file <path>` instructs Astra to read a specific spec or `.research/<slug>/README.md` file before making changes (opt-in only; Neon owns `docs/state.md` / `.agents/state.md` and distills relevant context into each brief).
    - For multi-line briefs, prefer writing the brief to a file and passing `--prompt-file <path>` to avoid shell quoting issues.
    - Worktrees branch from `HEAD` (or `--base <ref>`), so uncommitted changes in the main checkout are not included.
@@ -56,13 +56,13 @@ Run `astra` from `~/.local/bin`:
    ```bash
    astra send \
      [--thread <id|name>] \
-     [--thinking off|minimal|low|medium|high|xhigh] \
+     [--thinking off|minimal|low|medium|high|xhigh|max] \
      [--prompt-file <path>] \
      [--json] \
      "<follow-up instructions>"
    ```
-   - Resumes the same isolated `pi` or `codex` session inside the same worktree.
-   - Optional `--thinking` updates the thinking level for this and subsequent turns (`pi` only).
+   - Resumes the same isolated `codex` or `pi` session inside the same worktree.
+   - Optional `--thinking` updates the thinking / reasoning effort level for this and subsequent turns.
 
 4. **Inspect changes** (read-only, `BypassSandbox: false`):
    ```bash
