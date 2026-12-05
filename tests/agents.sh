@@ -24,12 +24,17 @@ chmod +x "$HOME/.local/bin/"{agy,pi,codex}
 
 neon --help > "$ROOT/neon-help.log"
 [[ ! -e "$AGY_LOG" ]]
-neon 'Check the current branch'
+neon
+grep -Fxq -- '--dangerously-skip-permissions' "$AGY_LOG"
 grep -Fxq 'high' "$AGY_LOG"
 grep -Fxq -- '-i' "$AGY_LOG"
+neon 'Check the current branch'
 grep -Fxq 'Then address this request: Check the current branch' "$AGY_LOG"
 neon --effort medium -c
-printf '%s\n' --effort medium -c > "$ROOT/expected-agy"
+printf '%s\n' --dangerously-skip-permissions --effort medium -c > "$ROOT/expected-agy"
+cmp "$ROOT/expected-agy" "$AGY_LOG"
+neon conversations list
+printf '%s\n' conversations list > "$ROOT/expected-agy"
 cmp "$ROOT/expected-agy" "$AGY_LOG"
 
 repo="$ROOT/project with spaces"

@@ -10,6 +10,8 @@ description: >-
 
 Use this skill when Neon (Antigravity / `agy`) delegates implementation or debugging to **Astra** (`gpt-6.2-astra` in `pi` or `codex`).
 
+The `neon` launcher passes `--dangerously-skip-permissions` to `agy`, so tool requests are auto-approved in new and resumed Neon sessions. Run `agy` directly to keep its normal permission behavior.
+
 ## Role Boundaries & Tool Hierarchy
 
 1. **Neon (`agy`) is the sole orchestrator and user interface.** Talk to the user about goals, tradeoffs, status, and final acceptance. Never let Astra invoke `agy` or orchestrate persistent peer/reviewer agents.
