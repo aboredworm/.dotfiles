@@ -7,11 +7,13 @@ Usage: neon [agy flags...] [initial task...]
 
 Launch Antigravity (agy) as the Neon orchestrator defaulting to the Astra skill
 and repo-local long-term state (AGENTS.md, docs/state.md, astra history).
+Neon sessions auto-approve tool requests (--dangerously-skip-permissions).
+Run agy directly to keep its normal permission behavior.
 
 Examples:
   neon                              # Orient on current repo state (default: --effort high)
   neon "implement X with medium"    # Orient and start working on a specific task
-  neon -c                           # Continue the most recent agy conversation (pass-through)
+  neon -c                           # Continue the most recent agy conversation
   neon --effort medium "debug Y"    # Override effort alongside an initial task
 EOF
 }
@@ -22,7 +24,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 case "${1:-}" in
-  acp|agent|agents|changelog|conversations|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+  acp|agent|agents|changelog|conversations|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update|usage)
     exec agy "$@"
     ;;
 esac
@@ -36,12 +38,11 @@ for arg in "$@"; do
   esac
 done
 
-default_flags=()
+default_flags=(--dangerously-skip-permissions)
 if [[ "$has_effort" == false ]]; then
   default_flags+=(--effort high)
 fi
 
-# Pass straight through when resuming/continuing or running explicit prompt modes.
 for arg in "$@"; do
   case "$arg" in
     -c|--continue|-r|--resume|--conversation|-i|--prompt-interactive|-p|--print|--prompt)
